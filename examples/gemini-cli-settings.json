@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "mcp-slim-gateway": {
+      "command": "python",
+      "args": ["-m", "mcp_slim_gateway", "serve"]
+    }
+  }
+}

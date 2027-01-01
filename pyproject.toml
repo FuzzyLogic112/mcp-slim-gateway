@@ -1,0 +1,64 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mcp-slim-gateway"
+version = "0.1.0"
+description = "Zero-infra local stdio MCP lazy-loading gateway that cuts tool-schema token bloat by ~90%, audits per-server token cost, auto-reaps idle subprocesses, and guards secrets."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [
+    { name = "FuzzyLogic112" },
+]
+keywords = [
+    "mcp",
+    "mcp-server",
+    "mcp-gateway",
+    "model-context-protocol",
+    "lazy-loading",
+    "token-optimization",
+    "context-engineering",
+    "claude-code",
+    "gemini-cli",
+    "codex",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries",
+]
+dependencies = [
+    "mcp>=1.10.0,<3.0.0",
+    "pydantic>=2.7.0,<3.0.0",
+    "tomli>=2.0.1; python_version < '3.11'",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pillow>=10.0.0",
+]
+
+[project.scripts]
+mcp-slim-gateway = "mcp_slim_gateway.cli:main"
+mcp-slim = "mcp_slim_gateway.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/FuzzyLogic112/mcp-slim-gateway"
+Repository = "https://github.com/FuzzyLogic112/mcp-slim-gateway"
+Issues = "https://github.com/FuzzyLogic112/mcp-slim-gateway/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mcp_slim_gateway"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
