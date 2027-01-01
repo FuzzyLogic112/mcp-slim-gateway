@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import sys
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from .config import (
 )
 from .runtime import index_configured_servers
 from .server import get_gateway_meta_tool_specs, run_stdio_server
+from .security import sanitize_output_value
 from .tokens import build_token_audit_report, format_token_audit_markdown
 
 
@@ -102,6 +104,16 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> None:
+    # SDK exception/log text can include downstream user data. The CLI emits safe summaries.
+    logging.disable(logging.CRITICAL)
+    try:
+        _main(argv)
+    except Exception as exc:
+        print(f"mcp-slim: {type(exc).__name__} (details withheld; check local configuration)", file=sys.stderr)
+        raise SystemExit(1) from None
+
+
+def _main(argv: list[str] | None = None) -> None:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
@@ -132,27 +144,32 @@ def main(argv: list[str] | None = None) -> None:
             config_path=cfg_path,
             overwrite_existing=bool(args.overwrite),
         )
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+        clean, _, _ = sanitize_output_value(res, redact=True, max_chars=32000)
+        print(json.dumps(clean, ensure_ascii=False, indent=2))
         return
 
     if cmd == "index":
         cfg, resolved = load_config(cfg_path)
         catalog = ToolCatalog(cfg.resolve_catalog_path(resolved))
         res = asyncio.run(index_configured_servers(cfg, catalog, only_server=args.server))
-        audit = build_token_audit_report(catalog.list_all_tools(), get_gateway_meta_tool_specs())
+        audit = build_token_audit_report(catalog.active_tools(cfg), get_gateway_meta_tool_specs())
         res["token_summary"] = audit["summary"]
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+        safe, _, _ = sanitize_output_value(res, redact=cfg.security.redact_secrets, max_chars=cfg.security.max_output_chars)
+        print(json.dumps(safe, ensure_ascii=False, indent=2))
+        if res["failed_server_count"]:
+            raise SystemExit(1)
         return
 
     if cmd == "audit":
         cfg, resolved = load_config(cfg_path)
         catalog = ToolCatalog(cfg.resolve_catalog_path(resolved))
         report = build_token_audit_report(
-            catalog.list_all_tools(),
+            catalog.active_tools(cfg),
             get_gateway_meta_tool_specs(),
             top_n=args.top,
         )
-        if args.format == "json":
+        report, _, truncated = sanitize_output_value(report, redact=cfg.security.redact_secrets, max_chars=cfg.security.max_output_chars)
+        if args.format == "json" or truncated:
             print(json.dumps(report, ensure_ascii=False, indent=2))
         else:
             print(format_token_audit_markdown(report))
@@ -161,9 +178,10 @@ def main(argv: list[str] | None = None) -> None:
     if cmd == "search":
         cfg, resolved = load_config(cfg_path)
         catalog = ToolCatalog(cfg.resolve_catalog_path(resolved))
-        enabled = {n for n, s in cfg.servers.items() if s.enabled}
+        enabled = catalog.active_servers(cfg)
         matches = catalog.search_tools(args.query, server=args.server, limit=args.limit, enabled_servers=enabled)
-        print(json.dumps({"query": args.query, "matches": matches}, ensure_ascii=False, indent=2))
+        safe, _, _ = sanitize_output_value({"query": args.query, "matches": matches}, redact=cfg.security.redact_secrets, max_chars=cfg.security.max_output_chars)
+        print(json.dumps(safe, ensure_ascii=False, indent=2))
         return
 
     if cmd == "install-snippet":

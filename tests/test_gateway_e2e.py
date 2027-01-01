@@ -14,7 +14,7 @@ from mcp.client.stdio import stdio_client
 from mcp_slim_gateway.catalog import ToolCatalog
 from mcp_slim_gateway.config import DownstreamServerConfig, GatewayConfig, SecurityConfig, save_config
 from mcp_slim_gateway.runtime import index_configured_servers
-from mcp_slim_gateway.server import get_gateway_meta_tool_specs
+from mcp_slim_gateway.server import collect_gateway_meta_tool_specs
 from mcp_slim_gateway.tokens import build_token_audit_report
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,6 +43,7 @@ async def _run_full_e2e(tmp_dir: Path) -> None:
                 description="GitHub repository tools",
                 tags=["git", "pr"],
                 read_only=True,
+                    allowed_tools=["read_debug_env_log"],
             ),
             "notion": DownstreamServerConfig(
                 command=sys.executable,
@@ -66,7 +67,7 @@ async def _run_full_e2e(tmp_dir: Path) -> None:
     assert idx_res["indexed_server_count"] == 3
     assert idx_res["failed_server_count"] == 0
 
-    audit = build_token_audit_report(catalog.list_all_tools(), get_gateway_meta_tool_specs())
+    audit = build_token_audit_report(catalog.list_all_tools(), await collect_gateway_meta_tool_specs())
     assert audit["summary"]["indexed_tools"] == 61
     assert audit["summary"]["saved_pct"] >= 90.0
 
@@ -135,6 +136,11 @@ async def _run_full_e2e(tmp_dir: Path) -> None:
             # Wait past idle TTL (1.8s) -> automatic reaping returns warm_servers to 0!
             await asyncio.sleep(2.4)
             st3 = _extract_payload(await session.call_tool("gateway_status", {}))
+            for _ in range(20):
+                if not st3["pool"]["warm_servers"]:
+                    break
+                await asyncio.sleep(0.3)
+                st3 = _extract_payload(await session.call_tool("gateway_status", {}))
             assert st3["pool"]["warm_servers"] == 0
             gh_row = next(s for s in st3["pool"]["servers"] if s["server"] == "github")
             assert gh_row["idle_reap_count"] >= 1

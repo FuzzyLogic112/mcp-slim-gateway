@@ -6,30 +6,81 @@ import asyncio
 import logging
 import os
 import sys
+from contextlib import asynccontextmanager
 import time
 from dataclasses import dataclass
 from typing import Any
 
 from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
+from mcp.client.stdio import stdio_client, get_default_environment
+from mcp.types import PaginatedRequestParams
+from jsonschema.validators import validator_for
+from referencing import Registry
 
 from .catalog import ToolCatalog
-from .config import DownstreamServerConfig, GatewayConfig
+from .config import DownstreamServerConfig, GatewayConfig, server_config_fingerprint
 
 logger = logging.getLogger("mcp_slim_gateway.runtime")
 
 
 def _build_stdio_params(cfg: DownstreamServerConfig) -> StdioServerParameters:
-    env: dict[str, str] | None = None
-    if cfg.env:
-        env = dict(os.environ)
-        env.update(cfg.env)
+    env = get_default_environment()
+    env.update({key: os.environ[key] for key in cfg.env_vars if key in os.environ})
+    env.update(cfg.env)
     return StdioServerParameters(
         command=cfg.command,
         args=list(cfg.args),
         env=env,
         cwd=cfg.cwd,
     )
+
+
+@asynccontextmanager
+async def _stdio_session(params: StdioServerParameters):
+    # Downstream stderr can contain raw credentials or user data. Do not forward it.
+    with open(os.devnull, "w", encoding="utf-8") as sink:
+        async with stdio_client(params, errlog=sink) as streams:
+            yield streams
+
+
+async def list_all_tools(session: ClientSession, timeout: float) -> list[dict[str, Any]]:
+    async def collect() -> list[dict[str, Any]]:
+        cursor = None
+        cursors: set[str] = set()
+        result = []
+        names: set[str] = set()
+        for _ in range(1000):
+            if cursor is None:
+                page = await session.list_tools()
+            else:
+                try:
+                    page = await session.list_tools(params=PaginatedRequestParams(cursor=cursor))
+                except TypeError:
+                    page = await session.list_tools(cursor=cursor)
+            for tool in page.tools:
+                row = _serialize_tool_obj(tool)
+                if not row["name"] or row["name"] in names:
+                    raise ValueError("Invalid or duplicate downstream tool name")
+                names.add(row["name"])
+                result.append(row)
+            cursor = getattr(page, "nextCursor", None) or getattr(page, "next_cursor", None)
+            if not cursor:
+                return result
+            if cursor in cursors:
+                raise ValueError("Repeated downstream pagination cursor")
+            cursors.add(cursor)
+        raise ValueError("Downstream pagination exceeded 1000 pages")
+    return await asyncio.wait_for(collect(), timeout=timeout)
+
+
+def valid_arguments(schema: dict[str, Any], arguments: dict[str, Any]) -> bool:
+    try:
+        cls = validator_for(schema)
+        cls.check_schema(schema)
+        # Only local references are resolved; no network registry or schema fetch.
+        return cls(schema, registry=Registry()).is_valid(arguments)
+    except Exception:
+        return False
 
 
 def _serialize_tool_obj(tool: Any) -> dict[str, Any]:
@@ -90,6 +141,7 @@ class _ToolRequest:
     tool_name: str
     arguments: dict[str, Any]
     future: asyncio.Future[dict[str, Any]]
+    expected: dict[str, Any]
 
 
 class _ServerRunner:
@@ -125,10 +177,15 @@ class _ServerRunner:
         self.last_used_at: float = 0.0
         self.call_count: int = 0
         self.stop_reason: str | None = None
+        self._accepting = True
+
+    @property
+    def is_alive(self) -> bool:
+        return self._task is not None and not self._task.done()
 
     @property
     def is_running(self) -> bool:
-        return self._task is not None and not self._task.done()
+        return self._accepting and self.is_alive
 
     async def start(self) -> None:
         self._task = asyncio.create_task(self._run(), name=f"mcp-slim:{self.server_name}")
@@ -138,17 +195,18 @@ class _ServerRunner:
                 f"Failed to start downstream MCP server '{self.server_name}': {self._startup_error}"
             ) from self._startup_error
 
-    async def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    async def call_tool(self, tool_name: str, arguments: dict[str, Any], expected: dict[str, Any]) -> dict[str, Any]:
         if not self.is_running:
             raise RuntimeError(f"Downstream MCP server '{self.server_name}' is not running.")
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
-        await self._queue.put(_ToolRequest(tool_name=tool_name, arguments=arguments, future=fut))
+        await self._queue.put(_ToolRequest(tool_name=tool_name, arguments=arguments, future=fut, expected=expected))
         return await fut
 
     async def stop(self) -> None:
         if self._task is None or self._task.done():
             return
+        self._accepting = False
         await self._queue.put(None)
         try:
             await asyncio.wait_for(self._task, timeout=5.0)
@@ -161,8 +219,9 @@ class _ServerRunner:
 
     async def _run(self) -> None:
         params = _build_stdio_params(self.server_cfg)
+        req = None
         try:
-            async with stdio_client(params, errlog=sys.stderr) as (read_stream, write_stream):
+            async with _stdio_session(params) as (read_stream, write_stream):
                 async with ClientSession(read_stream, write_stream) as session:
                     await asyncio.wait_for(
                         session.initialize(),
@@ -180,10 +239,11 @@ class _ServerRunner:
                                 timeout=self.idle_ttl_seconds,
                             )
                         except asyncio.TimeoutError:
+                            self._accepting = False
                             self.stop_reason = "idle_timeout"
                             logger.info(
                                 "Auto-reaping idle downstream MCP server '%s' after %.1fs",
-                                self.server_name,
+                                "[local server]",
                                 self.idle_ttl_seconds,
                             )
                             break
@@ -192,8 +252,16 @@ class _ServerRunner:
                             self.stop_reason = "shutdown"
                             break
 
+                        if req.future.cancelled():
+                            continue
                         self.last_used_at = time.monotonic()
                         try:
+                            current = next((row for row in await list_all_tools(session, self.call_timeout_seconds)
+                                            if row["name"] == req.tool_name), None)
+                            if current is None or any(current[k] != req.expected[k] for k in ("description", "inputSchema", "annotations")):
+                                raise RuntimeError("Downstream tool metadata changed; re-index and review")
+                            if req.future.cancelled():
+                                continue
                             raw_res = await asyncio.wait_for(
                                 session.call_tool(req.tool_name, req.arguments),
                                 timeout=self.call_timeout_seconds,
@@ -205,18 +273,25 @@ class _ServerRunner:
                         except Exception as exc:
                             if not req.future.done():
                                 req.future.set_exception(exc)
+                            if isinstance(exc, (TimeoutError, ConnectionError)):
+                                self._accepting = False
+                                self.stop_reason = "call_failed"
+                                break
         except BaseException as exc:
-            self.stop_reason = f"error: {exc}"
+            self.stop_reason = "error"
             if not self._ready.is_set():
                 self._startup_error = exc
                 self._ready.set()
-            # Fail any queued requests cleanly
+        finally:
+            self._accepting = False
+            if req is not None and not req.future.done():
+                req.future.set_exception(RuntimeError("Downstream session closed"))
             while not self._queue.empty():
                 pending = self._queue.get_nowait()
                 if pending is not None and not pending.future.done():
-                    pending.future.set_exception(RuntimeError(f"Server '{self.server_name}' exited: {exc}"))
-        finally:
+                    pending.future.set_exception(RuntimeError("Downstream session closed"))
             self._on_stopped(self.server_name, self)
+
 
 
 class DownstreamPool:
@@ -248,6 +323,7 @@ class DownstreamPool:
         server_name: str,
         tool_name: str,
         arguments: dict[str, Any],
+        expected: dict[str, Any],
     ) -> dict[str, Any]:
         if server_name not in self.config.servers:
             raise KeyError(f"Downstream server '{server_name}' is not configured.")
@@ -258,6 +334,9 @@ class DownstreamPool:
         lock = self._get_lock(server_name)
         async with lock:
             runner = self._runners.get(server_name)
+            if runner is not None and runner.is_alive and not runner.is_running:
+                await runner.stop()
+                runner = None
             if runner is None or not runner.is_running:
                 idle_ttl = srv_cfg.idle_ttl_seconds or self.config.idle_ttl_seconds
                 startup_timeout = srv_cfg.startup_timeout_seconds or self.config.startup_timeout_seconds
@@ -269,11 +348,15 @@ class DownstreamPool:
                     call_timeout_seconds=self.config.call_timeout_seconds,
                     on_stopped=self._on_runner_stopped,
                 )
-                await runner.start()
                 self._runners[server_name] = runner
+                try:
+                    await runner.start()
+                except BaseException:
+                    await runner.stop()
+                    raise
                 self._stats_spawn_count[server_name] = self._stats_spawn_count.get(server_name, 0) + 1
 
-        res = await runner.call_tool(tool_name, arguments)
+        res = await runner.call_tool(tool_name, arguments, expected)
         self._stats_total_calls[server_name] = self._stats_total_calls.get(server_name, 0) + 1
         return res
 
@@ -283,7 +366,7 @@ class DownstreamPool:
         warm_count = 0
         for name, srv_cfg in sorted(self.config.servers.items()):
             runner = self._runners.get(name)
-            running = bool(runner is not None and runner.is_running)
+            running = bool(runner is not None and runner.is_alive)
             if running:
                 warm_count += 1
             idle_sec = round(now - runner.last_used_at, 1) if (running and runner is not None) else None
@@ -292,7 +375,7 @@ class DownstreamPool:
                 {
                     "server": name,
                     "enabled": srv_cfg.enabled,
-                    "state": "warm" if running else "sleeping",
+                    "state": ("warm" if runner.is_running else "closing") if running else "sleeping",
                     "read_only": srv_cfg.read_only or self.config.security.global_read_only,
                     "idle_seconds": idle_sec,
                     "idle_ttl_seconds": ttl,
@@ -325,16 +408,25 @@ async def index_one_server(
 ) -> dict[str, Any]:
     """Start one downstream MCP server transiently, index its tools, and shut it down immediately."""
     params = _build_stdio_params(server_cfg)
-    async with stdio_client(params, errlog=sys.stderr) as (read_stream, write_stream):
+    async with _stdio_session(params) as (read_stream, write_stream):
         async with ClientSession(read_stream, write_stream) as session:
             await asyncio.wait_for(session.initialize(), timeout=startup_timeout)
-            tools_resp = await asyncio.wait_for(session.list_tools(), timeout=startup_timeout)
-            serialized = [_serialize_tool_obj(t) for t in tools_resp.tools]
+            serialized = await list_all_tools(session, startup_timeout)
+            collisions = {
+                existing["server"] for row in serialized
+                if (existing := catalog.get_tool(f"{server_name}.{row['name']}")) is not None
+                and existing["server"] != server_name
+            }
+            if collisions:
+                for other in collisions:
+                    catalog.mark_stale(other)
+                raise ValueError("Ambiguous qualified tool ID")
             return catalog.replace_server_tools(
                 server_name,
                 serialized,
                 server_description=server_cfg.description,
                 tags=server_cfg.tags,
+                config_fingerprint=server_config_fingerprint(server_cfg),
             )
 
 
@@ -353,16 +445,26 @@ async def index_configured_servers(
             continue
         targets.append((name, srv_cfg))
 
+    if not only_server:
+        for name in catalog.get_indexed_servers():
+            if name not in config.servers or not config.servers[name].enabled:
+                catalog.remove_server(name)
+    elif not targets:
+        return {"indexed": [], "failed": [{"server": only_server, "error": "Server not found or disabled"}],
+                "indexed_server_count": 0, "failed_server_count": 1}
+
     indexed: list[dict[str, Any]] = []
     failed: list[dict[str, str]] = []
 
     for name, srv_cfg in targets:
         timeout = srv_cfg.startup_timeout_seconds or config.startup_timeout_seconds
+        catalog.mark_stale(name)
         try:
             info = await index_one_server(name, srv_cfg, catalog, startup_timeout=timeout)
             indexed.append(info)
         except Exception as exc:
-            failed.append({"server": name, "error": str(exc)})
+            catalog.mark_stale(name)
+            failed.append({"server": name, "error": type(exc).__name__ + ": index failed (details withheld)"})
 
     return {
         "indexed": indexed,

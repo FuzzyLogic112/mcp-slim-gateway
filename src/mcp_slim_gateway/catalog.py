@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .config import GatewayConfig, server_config_fingerprint
 from .security import is_tool_read_only
 from .tokens import estimate_tool_schema_tokens
 
@@ -59,6 +61,13 @@ class ToolCatalog:
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if not self.db_path.exists():
+            try:
+                fd = os.open(self.db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                pass
+            else:
+                os.close(fd)
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
@@ -96,6 +105,27 @@ class ToolCatalog:
                 CREATE INDEX IF NOT EXISTS idx_tools_server ON tools(server);
                 """
             )
+            fields = {row["name"] for row in conn.execute("PRAGMA table_info(servers)")}
+            if "config_fingerprint" not in fields:
+                conn.execute("ALTER TABLE servers ADD COLUMN config_fingerprint TEXT")
+            if "stale" not in fields:
+                conn.execute("ALTER TABLE servers ADD COLUMN stale INTEGER NOT NULL DEFAULT 1")
+
+    def mark_stale(self, server: str) -> None:
+        with self._connect() as conn:
+            conn.execute("UPDATE servers SET stale=1 WHERE server=?", (server,))
+
+    def active_servers(self, config: GatewayConfig) -> set[str]:
+        return {
+            name for name, row in self.get_indexed_servers().items()
+            if name in config.servers and config.servers[name].enabled
+            and not row["stale"]
+            and row["config_fingerprint"] == server_config_fingerprint(config.servers[name])
+        }
+
+    def active_tools(self, config: GatewayConfig) -> list[dict[str, Any]]:
+        active = self.active_servers(config)
+        return [row for row in self.list_all_tools() if row["server"] in active]
 
     def replace_server_tools(
         self,
@@ -104,6 +134,7 @@ class ToolCatalog:
         *,
         server_description: str = "",
         tags: list[str] | None = None,
+        config_fingerprint: str | None = None,
     ) -> dict[str, Any]:
         """Atomically replace all indexed tools for one downstream server."""
         now = datetime.now(timezone.utc).isoformat()
@@ -154,15 +185,16 @@ class ToolCatalog:
             )
             conn.execute(
                 """
-                INSERT INTO servers (server, description, tags_json, tool_count, indexed_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO servers (server, description, tags_json, tool_count, indexed_at, config_fingerprint, stale)
+                VALUES (?, ?, ?, ?, ?, ?, 0)
                 ON CONFLICT(server) DO UPDATE SET
                     description = excluded.description,
                     tags_json = excluded.tags_json,
                     tool_count = excluded.tool_count,
-                    indexed_at = excluded.indexed_at
+                    indexed_at = excluded.indexed_at,
+                    config_fingerprint = excluded.config_fingerprint, stale = 0
                 """,
-                (server, server_description, json.dumps(tags or [], ensure_ascii=False), len(rows_to_insert), now),
+                (server, server_description, json.dumps(tags or [], ensure_ascii=False), len(rows_to_insert), now, config_fingerprint),
             )
 
         return {
@@ -205,6 +237,8 @@ class ToolCatalog:
                 "tags": json.loads(r["tags_json"] or "[]"),
                 "tool_count": int(r["tool_count"]),
                 "indexed_at": r["indexed_at"],
+                "config_fingerprint": r["config_fingerprint"],
+                "stale": bool(r["stale"]),
             }
         return result
 
