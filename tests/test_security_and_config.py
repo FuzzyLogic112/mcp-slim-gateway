@@ -16,7 +16,7 @@ from mcp_slim_gateway.security import check_tool_policy, sanitize_output_value
 
 
 def test_read_only_and_allow_deny_policies() -> None:
-    srv_ro = DownstreamServerConfig(command="python", args=["-m", "demo"], read_only=True)
+    srv_ro = DownstreamServerConfig(command="python", args=["-m", "demo"], read_only=True, allowed_tools=["list_items","get_record","delete_branch"])
     sec_default = SecurityConfig()
 
     assert check_tool_policy("demo", "list_items", {"readOnlyHint": True}, srv_ro, sec_default).allowed is True
@@ -24,9 +24,9 @@ def test_read_only_and_allow_deny_policies() -> None:
     assert denied.allowed is False
     assert "read-only" in (denied.reason or "")
 
-    # Heuristic fallback when annotations absent
+    # Unknown read-only hints fail closed
     assert check_tool_policy("demo", "update_record", None, srv_ro, sec_default).allowed is False
-    assert check_tool_policy("demo", "get_record", None, srv_ro, sec_default).allowed is True
+    assert check_tool_policy("demo", "get_record", None, srv_ro, sec_default).allowed is False
 
     # Allow / block lists
     srv_filtered = DownstreamServerConfig(
@@ -47,10 +47,10 @@ def test_secret_redaction_and_output_truncation() -> None:
     payload = {
         "content": [
             {"type": "text", "text": f"gh={fake_gh} openai={fake_sk} aws={fake_aws} password=SuperSecretPassword99"},
-            {"type": "text", "text": "X" * 600},
+            {"type": "text", "text": "X" * 60},
         ]
     }
-    sanitized, types, truncated = sanitize_output_value(payload, redact=True, max_chars=300)
+    sanitized, types, truncated = sanitize_output_value(payload, redact=True, max_chars=1000)
     first_text = sanitized["content"][0]["text"]
     assert fake_gh not in first_text
     assert fake_sk not in first_text
@@ -60,8 +60,11 @@ def test_secret_redaction_and_output_truncation() -> None:
     assert "OPENAI_OR_SK_KEY" in types
     assert "AWS_ACCESS_KEY" in types
     assert "CREDENTIAL_ASSIGNMENT" in types
-    assert truncated is True
-    assert "truncated by mcp-slim-gateway" in sanitized["content"][1]["text"]
+    assert truncated is False
+    limited, _, hit = sanitize_output_value(payload, redact=True, max_chars=128)
+    assert hit is True
+    assert limited["output_truncated"] is True
+    assert len(json.dumps(limited)) <= 128
 
 
 def test_import_from_gemini_json_and_codex_toml_skips_self_and_http(tmp_path: Path) -> None:

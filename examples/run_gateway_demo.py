@@ -28,7 +28,7 @@ from mcp.client.stdio import stdio_client
 from mcp_slim_gateway.catalog import ToolCatalog
 from mcp_slim_gateway.config import DownstreamServerConfig, GatewayConfig, SecurityConfig, save_config
 from mcp_slim_gateway.runtime import index_configured_servers
-from mcp_slim_gateway.server import get_gateway_meta_tool_specs
+from mcp_slim_gateway.server import collect_gateway_meta_tool_specs
 from mcp_slim_gateway.tokens import build_token_audit_report
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -60,6 +60,7 @@ async def run_demo() -> dict[str, Any]:
                     description="GitHub repository, PR, issue, and CI tools",
                     tags=["git", "pr", "issue", "代码仓库"],
                     read_only=True,
+                    allowed_tools=["read_debug_env_log"],
                 ),
                 "notion": DownstreamServerConfig(
                     command=sys.executable,
@@ -80,7 +81,7 @@ async def run_demo() -> dict[str, Any]:
         # Step 1: Index all 3 servers into local SQLite catalog (each server closes right after indexing)
         catalog = ToolCatalog(cfg.resolve_catalog_path(cfg_path))
         index_res = await index_configured_servers(cfg, catalog)
-        audit = build_token_audit_report(catalog.list_all_tools(), get_gateway_meta_tool_specs(), top_n=5)
+        audit = build_token_audit_report(catalog.list_all_tools(), await collect_gateway_meta_tool_specs(), top_n=5)
 
         # Step 2: Connect real MCP stdio client to mcp-slim-gateway
         gw_params = StdioServerParameters(
@@ -125,7 +126,17 @@ async def run_demo() -> dict[str, Any]:
                 # Wait past 2.0s idle TTL -> confirm automatic subprocess reaping!
                 await asyncio.sleep(2.6)
                 status_after_reap = _extract_payload(await session.call_tool("gateway_status", {}))
+                for _ in range(20):
+                    if not status_after_reap["pool"]["warm_servers"]:
+                        break
+                    await asyncio.sleep(0.3)
+                    status_after_reap = _extract_payload(await session.call_tool("gateway_status", {}))
 
+        assert index_res["failed_server_count"] == 0
+        assert len(meta_tools) == 4 and call_res["status"] == "ok"
+        assert blocked_delete["status"] == "blocked_by_policy"
+        assert status_initial["pool"]["warm_servers"] == status_after_search["pool"]["warm_servers"] == 0
+        assert status_after_call["pool"]["warm_servers"] == 1 and status_after_reap["pool"]["warm_servers"] == 0
         return {
             "index_summary": {
                 "indexed_servers": index_res["indexed_server_count"],

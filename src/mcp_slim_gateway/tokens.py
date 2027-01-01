@@ -96,7 +96,7 @@ def build_token_audit_report(
         gateway_bytes += b
         gateway_tokens += t
 
-    saved_tokens = max(0, direct_total_tokens - gateway_tokens)
+    saved_tokens = direct_total_tokens - gateway_tokens
     saved_pct = (
         round(saved_tokens / direct_total_tokens * 100.0, 1)
         if direct_total_tokens > 0
@@ -119,6 +119,7 @@ def build_token_audit_report(
             "gateway_total_bytes": gateway_bytes,
             "gateway_total_tokens": gateway_tokens,
             "saved_tokens_per_turn": saved_tokens,
+            "estimation_scope": "Tool definitions only; offline estimator, not actual model billing or later tool calls",
             "saved_pct": saved_pct,
         },
         "servers": server_ranking,
@@ -142,9 +143,9 @@ def format_token_audit_markdown(report: dict[str, Any]) -> str:
         "",
         f"- **Indexed Servers**: {s['indexed_servers']}",
         f"- **Indexed Tools**: {s['indexed_tools']}",
-        f"- **Direct Load Cost (every turn)**: ~{s['direct_total_tokens']:,} tokens ({s['direct_total_bytes']:,} bytes)",
+        f"- **Direct tool schema estimate**: ~{s['direct_total_tokens']:,} tokens ({s['direct_total_bytes']:,} bytes)",
         f"- **Via mcp-slim-gateway ({s['gateway_meta_tool_count']} meta-tools)**: ~{s['gateway_total_tokens']:,} tokens ({s['gateway_total_bytes']:,} bytes)",
-        f"- **Estimated Savings**: **~{s['saved_tokens_per_turn']:,} tokens/turn ({s['saved_pct']}%)**",
+        f"- **Estimated schema delta**: **~{s['saved_tokens_per_turn']:,} schema tokens ({s['saved_pct']}%)**",
         "",
         "## Per-Server Breakdown",
         "",

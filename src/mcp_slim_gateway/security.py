@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -46,7 +47,7 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("BEARER_TOKEN", re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9\-._~+/]{20,}=*")),
     (
         "CREDENTIAL_ASSIGNMENT",
-        re.compile(r"(?i)\b((?:api_?key|secret_?key|access_?token|password|passwd|client_?secret)\s*[:=]\s*['\"]?)([^\s'\",;}{]{8,})"),
+        re.compile(r"(?i)\b((?:api_?key|secret_?key|access_?token|password|passwd|client_?secret)['\"]?\s*[:=]\s*['\"]?)([^\s'\",;}{]+)"),
     ),
 )
 
@@ -59,18 +60,13 @@ class PolicyDecision:
 
 def is_tool_read_only(tool_name: str, annotations: dict[str, Any] | None) -> bool:
     """Determine conservatively whether a tool is read-only."""
-    if annotations:
-        if "readOnlyHint" in annotations and annotations["readOnlyHint"] is not None:
-            return bool(annotations["readOnlyHint"])
-        if "read_only_hint" in annotations and annotations["read_only_hint"] is not None:
-            return bool(annotations["read_only_hint"])
-        if annotations.get("destructiveHint") is True or annotations.get("destructive_hint") is True:
-            return False
-
-    lower = tool_name.lower()
-    if lower.startswith(_MUTATING_PREFIXES):
+    if tool_name.lower().startswith(_MUTATING_PREFIXES) or not annotations:
         return False
-    return lower.startswith(("get_", "list_", "read_", "search_", "find_", "query_", "audit_", "check_", "inspect_", "describe_", "show_", "status"))
+    if any(annotations.get(k) is True for k in ("destructiveHint", "destructive_hint")):
+        return False
+    flags = [annotations[k] for k in ("readOnlyHint", "read_only_hint") if k in annotations]
+    return bool(flags) and all(flag is True for flag in flags)
+
 
 
 def check_tool_policy(
@@ -87,18 +83,18 @@ def check_tool_policy(
     if server_cfg.blocked_tools and tool_name in server_cfg.blocked_tools:
         return PolicyDecision(False, f"Tool '{server_name}.{tool_name}' is explicitly listed in blocked_tools.")
 
-    if server_cfg.allowed_tools and tool_name not in server_cfg.allowed_tools:
+    if server_cfg.allowed_tools is not None and tool_name not in server_cfg.allowed_tools:
         return PolicyDecision(
             False,
             f"Tool '{server_name}.{tool_name}' is not in allowed_tools for server '{server_name}'.",
         )
 
     if security_cfg.global_read_only or server_cfg.read_only:
-        if not is_tool_read_only(tool_name, annotations):
+        if server_cfg.allowed_tools is None or tool_name not in server_cfg.allowed_tools or not is_tool_read_only(tool_name, annotations):
             scope = "global_read_only" if security_cfg.global_read_only else f"server '{server_name}' read_only=true"
             return PolicyDecision(
                 False,
-                f"Blocked by read-only policy ({scope}): '{server_name}.{tool_name}' is not marked read-only.",
+                f"Blocked by read-only policy ({scope}): '{server_name}.{tool_name}' must be explicitly allow-listed and have consistent read-only metadata.",
             )
 
     return PolicyDecision(True)
@@ -124,36 +120,95 @@ def redact_secrets(text: str) -> tuple[str, list[str]]:
     return out, found
 
 
+_SECRET_FIELDS = {
+    "password", "passwd", "apikey", "secretkey", "accesstoken", "refreshtoken",
+    "clientsecret", "privatekey", "authorization", "credential", "credentials",
+    "secret", "token", "awssecretaccesskey", "sessiontoken",
+}
+
+
+def _is_secret_field(key: str) -> bool:
+    normalized = re.sub(r"[^A-Za-z0-9]", "", key).lower()
+    return normalized in _SECRET_FIELDS or any(normalized.endswith(suffix) for suffix in ("apikey", "accesstoken", "refreshtoken", "secretkey", "clientsecret", "password", "privatekey"))
+
+
 def sanitize_output_value(
     value: Any,
     *,
     redact: bool,
     max_chars: int,
+    metadata: bool = False,
+    known_secrets: tuple[str, ...] = (),
 ) -> tuple[Any, list[str], bool]:
-    """Recursively redact strings in structured outputs and enforce max output size."""
-    redacted_types: list[str] = []
-    truncated = False
+    """Sanitize every JSON leaf and key, then bound the whole serialized result.
 
-    def _walk(obj: Any) -> Any:
-        nonlocal truncated
-        if isinstance(obj, str):
-            text = obj
-            if redact:
-                text, types = redact_secrets(text)
-                for t in types:
-                    if t not in redacted_types:
-                        redacted_types.append(t)
-            if len(text) > max_chars:
-                truncated = True
-                text = (
-                    text[:max_chars]
-                    + f"\n... [truncated by mcp-slim-gateway: exceeded max_output_chars={max_chars}]"
-                )
+    Never return partial JSON values that could be mistaken for successful results.
+    """
+    redacted_types: list[str] = []
+
+    def note(types: list[str]) -> None:
+        for label in types:
+            if label not in redacted_types:
+                redacted_types.append(label)
+
+    def clean(text: str) -> str:
+        if not redact:
             return text
+        for secret in known_secrets:
+            if secret and secret in text:
+                text = text.replace(secret, "[REDACTED:CONFIGURED]")
+                note(["CONFIGURED_CREDENTIAL"])
+        text, types = redact_secrets(text)
+        note(types)
+        return text
+
+    def _walk(obj: Any, depth: int = 0, in_schema: bool = False, sensitive_schema: bool = False) -> Any:
+        if depth > 100:
+            return "[omitted: nesting limit]"
+        if isinstance(obj, str):
+            # MCP typically duplicates structured output in a JSON text content item.
+            if redact and obj.lstrip().startswith(("{", "[")):
+                try:
+                    decoded = json.loads(obj)
+                except (ValueError, RecursionError):
+                    pass
+                else:
+                    if isinstance(decoded, (dict, list)):
+                        return json.dumps(_walk(decoded, depth + 1), ensure_ascii=False)
+            return clean(obj)
         if isinstance(obj, list):
-            return [_walk(item) for item in obj]
+            return [_walk(item, depth + 1, in_schema, sensitive_schema) for item in obj]
         if isinstance(obj, dict):
-            return {k: _walk(v) for k, v in obj.items()}
+            result: dict[str, Any] = {}
+            for key, val in obj.items():
+                safe_key = clean(str(key))
+                is_schema = in_schema or (metadata and key in ("inputSchema", "outputSchema"))
+                if redact and in_schema and sensitive_schema and key in ("default", "example", "examples", "enum", "const"):
+                    note(["STRUCTURED_CREDENTIAL"])
+                    # Omit sensitive samples/constraints visibly, not as usable defaults.
+                    safe_val = "[REDACTED:SECRET]"
+                elif redact and not is_schema and _is_secret_field(str(key)):
+                    note(["STRUCTURED_CREDENTIAL"])
+                    safe_val = "[REDACTED:SECRET]"
+                else:
+                    sensitive = sensitive_schema or (in_schema and _is_secret_field(str(key)))
+                    safe_val = _walk(val, depth + 1, is_schema, sensitive)
+                if safe_key != key:
+                    # Don't overwrite unrelated keys or expose the original.
+                    suffix = 1
+                    base = safe_key
+                    while safe_key in result or safe_key in obj:
+                        safe_key = f"{base}_{suffix}"
+                        suffix += 1
+                result[safe_key] = safe_val
+            return result
         return obj
 
-    return _walk(value), redacted_types, truncated
+    sanitized = _walk(value)
+    if len(json.dumps(sanitized, ensure_ascii=True)) > max_chars:
+        # Explicitly omit rather than truncate into an invalid or misleading schema.
+        marker = {"output_truncated": True, "message": "Result omitted: max_output_chars exceeded."}
+        if len(json.dumps(marker)) > max_chars:
+            marker = {}
+        return marker, redacted_types, True
+    return sanitized, redacted_types, False

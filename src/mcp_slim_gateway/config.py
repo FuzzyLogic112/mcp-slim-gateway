@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
-import shutil
-from datetime import datetime
+import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -30,11 +31,12 @@ SELF_SERVER_NAMES = frozenset(
 class DownstreamServerConfig(BaseModel):
     """Configuration for one managed downstream local stdio MCP server."""
 
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     command: str = Field(..., min_length=1, description="Executable command to spawn the downstream MCP server.")
     args: list[str] = Field(default_factory=list, description="CLI arguments passed to command.")
     env: dict[str, str] = Field(default_factory=dict, description="Optional environment variables for the subprocess.")
+    env_vars: list[str] = Field(default_factory=list, description="Explicit names of additional parent environment variables to forward.")
     cwd: str | None = Field(default=None, description="Optional working directory.")
     enabled: bool = Field(default=True, description="Whether this server is active in the gateway.")
     description: str = Field(default="", description="Optional short note describing this server's domain.")
@@ -53,9 +55,9 @@ class DownstreamServerConfig(BaseModel):
         default=False,
         description="When True, blocks mutating/non-read-only tools on this server.",
     )
-    allowed_tools: list[str] = Field(
-        default_factory=list,
-        description="Optional whitelist of tool names (without server prefix) allowed on this server.",
+    allowed_tools: list[str] | None = Field(
+        default=None,
+        description="Explicit reviewed list of allowed tools; null means unrestricted, [] means deny all.",
     )
     blocked_tools: list[str] = Field(
         default_factory=list,
@@ -66,7 +68,7 @@ class DownstreamServerConfig(BaseModel):
 class SecurityConfig(BaseModel):
     """Global policy and output-redaction settings for the gateway."""
 
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     global_read_only: bool = Field(
         default=False,
@@ -86,7 +88,7 @@ class SecurityConfig(BaseModel):
 class GatewayConfig(BaseModel):
     """Top-level configuration persisted in `~/.mcp-slim/config.json`."""
 
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     version: int = 1
     catalog_path: str | None = Field(
@@ -130,20 +132,39 @@ def load_config(config_path: Path | str | None = None) -> tuple[GatewayConfig, P
     if not path.exists():
         return GatewayConfig(), path
     raw = json.loads(path.read_text(encoding="utf-8"))
-    return GatewayConfig.model_validate(raw), path
+    cfg = GatewayConfig.model_validate(raw)
+    if any(_is_self_server(n, s.command, s.args) for n, s in cfg.servers.items()):
+        raise ValueError("Recursive gateway configuration")
+    return cfg, path
+
+
+def server_config_fingerprint(config: DownstreamServerConfig) -> str:
+    """Digest the exact server configuration without placing launch credentials in catalog metadata."""
+    payload = json.dumps(config.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _atomic_private_write(path: Path, text: str) -> None:
+    fd, tmp = tempfile.mkstemp(prefix=".mcp-slim-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def save_config(config: GatewayConfig, config_path: Path | str | None = None, *, backup: bool = True) -> Path:
     path = Path(config_path).expanduser().resolve() if config_path else default_config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     if backup and path.exists():
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
         bak = path.with_name(f"{path.stem}.bak.{stamp}{path.suffix}")
-        shutil.copy2(path, bak)
-    path.write_text(
-        json.dumps(config.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+        _atomic_private_write(bak, path.read_text(encoding="utf-8"))
+    _atomic_private_write(path, json.dumps(config.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n")
     return path
 
 
@@ -206,20 +227,55 @@ def parse_client_servers(source_path: Path, client: ClientKind) -> tuple[dict[st
         if not cmd or not isinstance(cmd, str):
             skipped.append(f"{name}: non-stdio entry (missing 'command', e.g., HTTP/SSE URL)")
             continue
-        args = [str(a) for a in (entry.get("args") or [])]
+        args = entry.get("args") or []
+        if not isinstance(args, list) or any(not isinstance(a, str) for a in args):
+            skipped.append(f"{name}: invalid launch arguments")
+            continue
         if _is_self_server(name, cmd, args):
             skipped.append(f"{name}: skipped self-reference to avoid gateway recursion")
             continue
-        env_raw = entry.get("env") or {}
-        env = {str(k): str(v) for k, v in env_raw.items()} if isinstance(env_raw, dict) else {}
-        cwd = str(entry["cwd"]) if entry.get("cwd") else None
-        parsed_servers[name] = DownstreamServerConfig(
-            command=cmd,
-            args=args,
-            env=env,
-            cwd=cwd,
-            enabled=not bool(entry.get("disabled", False)),
-        )
+        # Do not silently discard client-specific approval or isolation controls.
+        supported_fields = {
+            "command", "args", "env", "cwd", "enabled", "disabled",
+            "enabled_tools", "disabled_tools", "env_vars", "allowed_tools",
+            "blocked_tools", "read_only", "includeTools", "excludeTools",
+        }
+        if set(entry) - supported_fields:
+            skipped.append(f"{name}: unsupported client settings; review and configure manually")
+            continue
+        try:
+            allowed_lists = [
+                entry[k] for k in ("allowed_tools", "enabled_tools", "includeTools")
+                if k in entry and entry[k] is not None
+            ]
+            blocked_lists = [
+                entry[k] for k in ("blocked_tools", "disabled_tools", "excludeTools")
+                if k in entry and entry[k] is not None
+            ]
+            if any(not isinstance(items, list) or any(not isinstance(x, str) for x in items)
+                   for items in allowed_lists + blocked_lists):
+                raise ValueError("Invalid tool filter")
+            allowed = sorted(set.intersection(*(set(x) for x in allowed_lists))) if allowed_lists else None
+            blocked = sorted(set.union(*(set(x) for x in blocked_lists))) if blocked_lists else []
+            env_raw = entry.get("env") or {}
+            env_vars = entry.get("env_vars") or []
+            if not isinstance(env_raw, dict) or not isinstance(env_vars, list) or any(not isinstance(x, str) for x in env_vars):
+                raise ValueError("Unsupported environment settings")
+            if any(k in entry and not isinstance(entry[k], bool) for k in ("enabled", "disabled", "read_only")):
+                raise ValueError("Invalid enabled/read-only settings")
+            parsed_servers[name] = DownstreamServerConfig(
+                command=cmd,
+                args=args,
+                env=env_raw,
+                env_vars=env_vars,
+                cwd=str(entry["cwd"]) if entry.get("cwd") else None,
+                enabled=entry.get("enabled", True) and not entry.get("disabled", False),
+                read_only=entry.get("read_only", False),
+                allowed_tools=allowed,
+                blocked_tools=blocked,
+            )
+        except (ValueError, TypeError):
+            skipped.append(f"{name}: invalid or unsupported client settings")
 
     return parsed_servers, skipped
 
