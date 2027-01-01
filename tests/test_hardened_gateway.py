@@ -4,9 +4,12 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -139,6 +142,12 @@ async def _real_roundtrip(tmp_path):
                 assert status["pool"]["warm_servers"] == 0
         err.seek(0)
         assert "TEST_ONLY_DUMMY_VALUE" not in err.read()
+    # The parent also owns a catalog object; neither it nor the stdio gateway
+    # may hold an open database handle after the context exits.
+    renamed = catalog.db_path.with_name("catalog-verified-closed.db")
+    catalog.db_path.rename(renamed)
+    renamed.unlink()
+    assert not renamed.exists()
 
 
 def test_paginated_stdio_routing_metadata_schema_and_redaction(tmp_path):
@@ -174,3 +183,34 @@ def test_ambiguous_catalog_ids_invalidate_both(tmp_path):
     result=asyncio.run(index_configured_servers(cfg,catalog))
     assert result["failed_server_count"] == 1
     assert catalog.active_tools(cfg) == []
+
+
+def test_connections_close_after_reads_writes_and_transactions(tmp_path, monkeypatch):
+    """Assert closed handles on all OSes (rename/unlink alone cannot prove it on POSIX)."""
+    actual_connect = sqlite3.connect
+    handles = []
+
+    def tracked_connect(*args, **kwargs):
+        connection = actual_connect(*args, **kwargs)
+        handles.append(connection)  # keep all references alive deliberately
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", tracked_connect)
+    catalog = ToolCatalog(tmp_path / "close-check.db")
+    catalog.replace_server_tools("sample", [{"name": "read_card"}])
+    assert catalog.get_tool("sample.read_card")
+    assert catalog.list_all_tools()
+    catalog.get_indexed_servers()
+    catalog.mark_stale("sample")
+    with pytest.raises(sqlite3.IntegrityError):
+        # Duplicate names inside a replacement fail atomically.
+        catalog.replace_server_tools("sample", [{"name": "read_card"}, {"name": "read_card"}])
+    assert catalog.get_tool("sample.read_card")
+    catalog.remove_server("sample")
+    assert len(handles) >= 8
+    for connection in handles:
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            connection.execute("SELECT 1")
+    moved = catalog.db_path.with_name("closed.db")
+    catalog.db_path.rename(moved)
+    moved.unlink()
