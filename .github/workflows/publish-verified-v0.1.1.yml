@@ -1,0 +1,66 @@
+name: Publish verified gateway v0.1.1
+on:
+  push:
+    branches: [release-once/gateway-v0.1.1-7077c192]
+permissions: {}
+concurrency:
+  group: publish-gateway-v0-1-1
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    if: github.repository == 'FuzzyLogic112/mcp-slim-gateway' && github.ref == 'refs/heads/release-once/gateway-v0.1.1-7077c192'
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Verify the main CI and create only the matching tag and release
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import json, os, urllib.request, urllib.error
+          repo = 'FuzzyLogic112/mcp-slim-gateway'
+          base = 'https://api.github.com/repos/' + repo + '/'
+          expected = '7077c192c0c15db712679bc62cd7757211fb7bab'
+          tag = 'v0.1.1'
+          old = '7c20617059eae61c3f9fb2cb5646b5acbc71c249'
+          run_id = 53277516382
+          def api(path, data=None, expect=200):
+              req = urllib.request.Request(base + path, data=json.dumps(data).encode() if data is not None else None, headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json'})
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      status, body = resp.status, resp.read()
+              except urllib.error.HTTPError as err:
+                  status, body = err.code, b''
+              if status != expect:
+                  raise SystemExit(f'{path}: expected HTTP {expect}, got {status}')
+              return json.loads(body) if body else None
+          def check(ok, message):
+              if not ok: raise SystemExit(message)
+          check(api('git/ref/heads/main')['object']['sha'] == expected, 'main moved')
+          ci = api('actions/runs/' + str(run_id))
+          check((ci['workflow_id'], ci['event'], ci['head_branch'], ci['head_sha'], ci['status'], ci['conclusion']) == (476506419, 'push', 'main', expected, 'completed', 'success'), 'unverified main workflow')
+          jobs = api('actions/runs/' + str(run_id) + '/jobs?per_page=100')
+          check(jobs['total_count'] == 6 and len(jobs['jobs']) == 6 and all(j['conclusion'] == 'success' for j in jobs['jobs']), 'incomplete CI matrix')
+          def check_old():
+              check(api('git/ref/tags/v0.1.0')['object']['sha'] == old, 'v0.1.0 tag changed')
+              check(api('releases/tags/v0.1.0')['id'] == 506276776, 'v0.1.0 release changed')
+          check_old()
+          api('git/ref/tags/' + tag, expect=404)
+          api('releases/tags/' + tag, expect=404)
+          check(api('git/ref/heads/main')['object']['sha'] == expected, 'main changed before publication')
+          ref = api('git/refs', {'ref': 'refs/tags/' + tag, 'sha': expected}, 201)
+          check(ref['object']['sha'] == expected, 'tag target mismatch')
+          notes = """### Changes
+          - Inspect large tool schemas in redacted character pages; the default response for small schemas is retained.
+          - Mark only changed tool definitions as stale. Re-index the downstream service before invoking stale tools.
+          - Distinguish queued timeouts and requests with unknown outcomes; support best-effort downstream cancellation and retire unusable runners. Do not retry an unknown outcome until you check the downstream state.
+
+          ### Verification
+          [PR #2](https://github.com/FuzzyLogic112/mcp-slim-gateway/pull/2) · [Version-commit CI](https://github.com/FuzzyLogic112/mcp-slim-gateway/actions/runs/53277516382). Six Windows/Linux matrix jobs with MCP SDK 1.29.0 and 2.4.1 ran the test suite and synthetic stdio demo. No production downstream services or macOS hosts were tested. Source release only."""
+          release = api('releases', {'tag_name': tag, 'target_commitish': expected, 'name': tag, 'body': notes, 'draft': False, 'prerelease': False}, 201)
+          check(not release['draft'] and not release['prerelease'] and release['tag_name'] == tag and api('git/ref/tags/' + tag)['object']['sha'] == expected, 'release verification failed')
+          check_old()
+          print('Published:', release['html_url'], 'commit:', expected)
