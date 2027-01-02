@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mcp-slim-gateway"
-version = "0.1.0"
+version = "0.1.1"
 description = "Zero-infra local stdio MCP lazy-loading gateway that cuts tool-schema token bloat by ~90%, audits per-server token cost, auto-reaps idle subprocesses, and guards secrets."
 readme = "README.md"
 license = { text = "MIT" }
