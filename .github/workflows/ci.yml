@@ -30,7 +30,12 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]" "mcp==${{ matrix.mcp }}"
+      - name: Run automated tests on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python -m pytest -v --basetemp "$env:TEMP\pytest-slim"
       - name: Run automated tests
+        if: runner.os != 'Windows'
         run: python -m pytest -v
       - name: Run live stdio gateway benchmark demo
         run: python examples/run_gateway_demo.py

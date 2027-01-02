@@ -4,7 +4,7 @@
 
 **本地 MCP 懒加载省 Token 网关、Token 体检台与空闲子进程回收器**。
 
-用 **1 个本地 `stdio` 网关入口** 接管你电脑上安装的几十个 MCP Server：把原本每轮对话开场白白吃掉 **2 万～5 万 Token** 的臃肿工具说明书收进本地 SQLite 目录，只向 AI 暴露 **4 个紧凑元工具（演示约 735 Token）**——平常下游 MCP 全部休眠（不常驻下游进程），用到哪个工具再按需启动，闲置自动关闭回收进程，顺带提供 **Token 占用排行榜、只读安全策略与输出密钥自动脱敏**。
+用 **1 个本地 `stdio` 网关入口** 接管你电脑上安装的几十个 MCP Server：把下游工具定义收进本地 SQLite 目录，只向 AI 暴露 **4 个紧凑元工具（示例估算 818 Token，非实际账单）**——平常下游 MCP 全部休眠（不常驻下游进程），用到哪个工具再按需启动，闲置自动关闭回收进程，顺带提供 **Token 占用排行榜、只读安全策略与输出密钥自动脱敏**。
 
 ---
 
@@ -14,7 +14,7 @@
 
 | 指标 | 直连 3 个 MCP（改造前） | 通过 `mcp-slim-gateway`（改造后） | 改善效果 |
 | --- | ---: | ---: | --- |
-| **工具 Schema 估算（非实际账单）** | **25,524 tokens**（93,284 bytes） | **735 tokens**（2,604 bytes） | **估计减少 24,789 tokens（-97.1%）** |
+| **工具 Schema 估算（非实际账单）** | **25,524 tokens**（93,284 bytes） | **818 tokens**（2,919 bytes） | **估计减少 24,706 tokens（-96.8%）** |
 | **启动时常驻后台子进程数** | 3 个全部拉起空转 | **0 个**（检索与看 Schema 均不启动进程） | **空闲时不保留已启动的下游进程** |
 | **跨客户端维护成本** | Gemini / Codex / Cursor / Claude 各配一份 | 统一导入托管，客户端只配 1 条入口 | **一次维护，多端共用** |
 | **写操作与敏感输出防护** | 取决于下游各自实现 | 统一 `read_only` 预检拦截 + 密钥自动脱敏 | **拒绝不符合本地策略的已索引调用；不等于沙箱** |
@@ -28,7 +28,7 @@
 | 元工具 | 作用 | 是否启动下游 MCP |
 | --- | --- | --- |
 | `search_tools` | 在本地 SQLite 目录中按关键词检索工具（支持**中英双语**与 `camelCase`/`snake_case` 分词），仅返回紧凑卡片 | **否（0 进程启动）** |
-| `inspect_tool` | 拉取单个目标工具（`<server>.<tool>`）的完整 JSON `inputSchema` 与本地策略状态 | **否（0 进程启动）** |
+| `inspect_tool` | 读取单工具的脱敏 Schema，小工具直接返回，大工具分段续读 | **否（0 进程启动）** |
 | `call_tool` | 先校验策略（`read_only` / `allowed_tools` / `blocked_tools`），通过后**按需懒加载启动**目标下游 MCP 执行，并对返回结果做**密钥自动脱敏 + 超长截断** | **是（仅启动该 1 个下游服务）** |
 | `gateway_status` | 查看当前休眠/热运行中的下游服务、空闲倒计时、自动回收次数与实时 Token 节省统计 | **否** |
 
@@ -87,7 +87,7 @@ mcp-slim --version
 python examples/run_gateway_demo.py
 ```
 
-该脚本会自动拉起 3 套本地模拟臃肿 MCP（共 61 个工具），完成建索引、输出工具 Schema 估算报告（MCP SDK 1.29.0 下 **25,524 → 735 估算 Token，-97.1%**），再通过真实 `mcp.ClientSession` 实测中英双语零启动检索、只读策略拦截、按需懒加载、敏感密钥脱敏与 2 秒空闲自动回收！
+该脚本会自动拉起 3 套本地模拟臃肿 MCP（共 61 个工具），完成建索引、输出工具 Schema 估算报告（MCP SDK 1.29.0 下 **25,524 → 818 估算 Token，-96.8%**），再通过真实 `mcp.ClientSession` 实测中英双语零启动检索、只读策略拦截、按需懒加载、敏感密钥脱敏与 2 秒空闲自动回收！
 
 ### 3. 接管你电脑里现有的 MCP
 
@@ -162,10 +162,10 @@ args = ["-m", "mcp_slim_gateway", "serve"]
     "direct_total_bytes": 93284,
     "direct_total_tokens": 25524,
     "gateway_meta_tool_count": 4,
-    "gateway_total_bytes": 2604,
-    "gateway_total_tokens": 735,
-    "saved_tokens_per_turn": 24789,
-    "saved_pct": 97.1
+    "gateway_total_bytes": 2919,
+    "gateway_total_tokens": 818,
+    "saved_tokens_per_turn": 24706,
+    "saved_pct": 96.8
   },
   "gateway_meta_tools": ["search_tools", "inspect_tool", "call_tool", "gateway_status"],
   "warm_servers_before_call": 0,
@@ -190,6 +190,14 @@ args = ["-m", "mcp_slim_gateway", "serve"]
 ```
 
 ---
+
+## 分页读取与安全重试
+
+- `inspect_tool(tool_id)` 对能放进输出预算的小 Schema 仍直接返回 `inputSchema`。大 Schema 自动返回第一页；也可显式传 `schema_offset=0, schema_max_chars=1200`。按返回的 `next_offset` 续读同一个工具，把 `schema_chunk` **原样拼接**，最后只调用一次 JSON 解析。偏移量以脱敏后的 Unicode 字符计，不是 UTF-8 字节数；`schema_max_chars` 是上限而不是固定步长。最后一页 `complete=true, next_offset=null`。如果读取期间重建索引，请从第一页重新开始。
+- Schema 先脱敏再分页；不要用原始 Schema 的长度推算偏移。每个返回值（包含转义后的 chunk 和分页元数据）的 JSON 长度都受 `security.max_output_chars` 约束；不计 SDK 可能重复封装的文本内容或传输协议开销。处理常见敏感字段、配置中的已知值和凭证模式，但不保证识别任意非标准秘密。**原始索引数据库仍需保护**。
+- 同一下游中，发现某项工具的现场定义与索引不符时，本次拒绝执行并仅把这一项标记为 `stale: true`。搜索/检查仍能看到此状态和重索引提示，但重复调用直接拒绝，即使定义又被改回也不会自行解锁。审核变更后执行 `mcp-slim index --server <服务名>`（如有自定义配置，加 `--config`）。成功替换服务索引后清除旧标记。旧 SQLite 工具表自动补列，不要求删除已有数据库。 已排队的请求在取得服务锁后会再次核对当前索引；现场定义检查结束后、发出调用前再次校验代数。等待期间若工具过期、服务不可用或索引已换代，请重新检查当前记录后发起新调用，不沿用旧快照；旧调用不能把新版索引标为过期。跨进程重索引与协议发送之间并不是分布式原子事务，已发出的请求仍不能撤回。
+- 同一服务的调用串行。同一服务正忙时，最多等待 `queue_timeout_seconds`（缺省取 `call_timeout_seconds`）；返回 `queue_timeout` 表示**这次工具调用没有发给下游**。释放资源后可重新提交。不同服务不共用这一排队锁。
+- 执行中取消或超时，网关通过 MCP SDK 尽力发送 `notifications/cancelled`，停止复用这条会话，让后面的快请求使用新进程。取消不是事务回滚。已发出而收不到确定结果时返回 `unknown_outcome`：**操作可能已在下游执行，请核实后再重试**。网关不自动重试。主动取消的调用方通常只会收到本地取消异常，不应据此认定下游没有执行。
 
 ## 自动化测试
 
@@ -216,7 +224,7 @@ pytest -v
 - `allowed_tools: null` 表示无显式允许名单，`allowed_tools: []` 表示拒绝全部。**旧版本自动生成的空名单需要由用户重新审查**；确认普通模式确实允许所有已索引工具时才设为 null。未索引、陈旧或现场工具定义变更的调用不执行。开启 `read_only` 时，必须同时提供明确经人工审核的工具允许名单及一致的只读工具注解；名称和注解只是辅助，不是授权边界。真实隔离依赖下游最小权限凭据；不信任服务不能因其声称只读就托管运行。
 - Codex 的 `enabled`、`enabled_tools`、`disabled_tools` 和本地 `env_vars` 现已保留。[官方配置参考](https://developers.openai.com/codex/config-reference/)。其他客户端已识别的允许/阻止字段同样映射。带不支持的客户端控制设置的服务会跳过，由用户审查后手工配置，不静默删除审批/执行环境限制。配置校验拒绝未知字段；`index` 有部分或全部失败时返回非零退出码。
 - 下游继承 MCP SDK 基础环境，仅额外转发 `env_vars` 列出的变量和本服务 `env`。配置与备份仍应作为敏感本地文件处理（POSIX 新文件采用 0600；Windows ACL 由用户/系统控制）。CLI 不再直接转发下游 stderr、未过滤错误或 SDK 日志。输出脱敏针对常见模式、结构化敏感字段及已配置敏感值，不能保证发现所有秘密、编码内容或二进制数据。结果上限按完整 JSON 字符长度，过长整段明确省略，非部分 JSON。
-- 运行时使用注册的真实元工具定义和下游同字段口径估算，含 name/description/inputSchema/annotations；不含输出 Schema、标题、外层协议或工具调用结果，不代表模型账单。SDK 2.4.1 的同一合成演示为 22,887→666 估算 Token（97.1%）。小下游目录可能出现负节省。两版数据来自模拟工具，不保证每个真实客户端和每轮请求。
+- 运行时使用注册的真实元工具定义和下游同字段口径估算，含 name/description/inputSchema/annotations；不含输出 Schema、标题、外层协议或工具调用结果，不代表模型账单。SDK 2.4.1 的同一合成演示为 22,887→735 估算 Token（96.8%）。小下游目录可能出现负节省。两版数据来自模拟工具，不保证每个真实客户端和每轮请求。
 - 本地验证使用 Linux / Python 3.12、MCP SDK 1.29.0 与 2.4.1、合成只读 stdio 服务；Windows/macOS 实际客户端及生产凭据行为仍需要独立验收。
 
 ## License

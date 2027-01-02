@@ -22,7 +22,8 @@ except ImportError:  # pragma: no cover - compatibility with mcp 1.x
 
 from .catalog import ToolCatalog
 from .config import GatewayConfig, load_config
-from .runtime import DownstreamPool, _serialize_tool_obj, valid_arguments
+from .runtime import DownstreamPool, CatalogChanged, MetadataChanged, QueueTimeout, UnknownOutcome, _serialize_tool_obj, valid_arguments
+from .schema_pages import schema_page
 from .security import check_tool_policy, sanitize_output_value, _is_secret_field
 from .tokens import build_token_audit_report
 
@@ -136,7 +137,9 @@ def create_gateway_server(
             if srv_cfg is not None:
                 ann = (catalog.get_tool(m["tool_id"]) or {}).get("annotations")
                 decision = check_tool_policy(m["server"], m["name"], ann, srv_cfg, config.security)
-                m["policy_allowed"] = decision.allowed
+                m["policy_allowed"] = decision.allowed and not m["stale"]
+                if m["stale"]:
+                    m["hint"] = "Re-index this tool: mcp-slim index"
         return safe({
             "query": query,
             "server_filter": server,
@@ -155,6 +158,8 @@ def create_gateway_server(
             str,
             Field(min_length=3, description="Qualified tool ID '<server>.<tool>' returned by search_tools."),
         ],
+        schema_offset: Annotated[int, Field(ge=0, description="Character offset in the redacted schema.")] = 0,
+        schema_max_chars: Annotated[int | None, Field(ge=1, description="Optional maximum characters per chunk.")] = None,
     ) -> dict[str, Any]:
         """Fetch the full JSON inputSchema, description, and policy status for one tool_id from local cache."""
         record = catalog.get_tool(tool_id)
@@ -174,8 +179,14 @@ def create_gateway_server(
             decision = check_tool_policy(srv_name, record["name"], record["annotations"], srv_cfg, config.security)
             policy = {"allowed": decision.allowed, "reason": decision.reason}
 
-        return safe({
+        if record["stale"]:
+            policy = {"allowed": False, "reason": "Re-index this tool: mcp-slim index"}
+        # Sanitize the entire document once, before slicing; a boundary may split a secret.
+        # Metadata always uses redaction, independent of downstream output preferences.
+        clean_record, _, _ = sanitize_output_value({
             "found": True,
+            "stale": record["stale"],
+            **({"hint": "Re-index this tool: mcp-slim index"} if record["stale"] else {}),
             "tool_id": record["tool_id"],
             "server": srv_name,
             "name": record["name"],
@@ -185,7 +196,8 @@ def create_gateway_server(
             "read_only": record["read_only"],
             "estimated_tokens": record["estimated_tokens"],
             "policy": policy,
-        }, metadata=True)
+        }, redact=True, known_secrets=configured_secrets, max_chars=None, metadata=True)
+        return schema_page(clean_record, schema_offset, schema_max_chars, config.security.max_output_chars)
 
     @server.tool(
         name="call_tool",
@@ -207,6 +219,8 @@ def create_gateway_server(
         if entry is None or entry["server"] not in catalog.active_servers(config):
             return safe({"status": "error", "tool_id": tool_id,
                          "error": "Unknown or stale tool; run mcp-slim index and review"})
+        if entry["stale"]:
+            return safe({"status": "error", "stale": True, "hint": "Re-index this tool: mcp-slim index"})
         server_name, tool_name = entry["server"], entry["name"]
         srv_cfg = config.servers[server_name]
         annotations = entry["annotations"]
@@ -221,8 +235,23 @@ def create_gateway_server(
 
         if not valid_arguments(entry["inputSchema"], arguments or {}):
             return safe({"status": "error", "tool_id": tool_id, "error": "Arguments do not satisfy the indexed inputSchema"})
+        def verify_catalog() -> None:
+            status = catalog.call_admission_status(entry, config)
+            if status != "current":
+                raise CatalogChanged(status)
+
         try:
-            raw_res = await pool.call_tool(server_name, tool_name, dict(arguments or {}), entry)
+            raw_res = await pool.call_tool(server_name, tool_name, dict(arguments or {}), entry, verify_catalog)
+        except CatalogChanged as exc:
+            return safe({"status": "error", "stale": exc.stale,
+                         "hint": "Catalog changed; inspect current tool or re-index: mcp-slim index"})
+        except MetadataChanged:
+            catalog.mark_tool_stale(tool_id, entry["indexed_at"])
+            return safe({"status": "error", "stale": True, "hint": "Downstream definition changed; re-index: mcp-slim index"})
+        except QueueTimeout:
+            return safe({"status": "queue_timeout", "hint": "Queue deadline expired before dispatch."})
+        except UnknownOutcome:
+            return safe({"status": "unknown_outcome", "hint": "操作可能已在下游执行，请核实后再重试"})
         except Exception as exc:
             return safe({
                 "status": "error",

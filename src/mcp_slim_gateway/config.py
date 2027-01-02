@@ -110,6 +110,10 @@ class GatewayConfig(BaseModel):
         gt=0,
         description="Default timeout in seconds for a single downstream tool invocation.",
     )
+    queue_timeout_seconds: float | None = Field(
+        default=None, gt=0,
+        description="Maximum wait for a busy server before dispatch (defaults to call_timeout_seconds).",
+    )
     security: SecurityConfig = Field(default_factory=SecurityConfig)
     servers: dict[str, DownstreamServerConfig] = Field(default_factory=dict)
 

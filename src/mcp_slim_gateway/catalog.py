@@ -121,6 +121,35 @@ class ToolCatalog:
             if "stale" not in fields:
                 conn.execute("ALTER TABLE servers ADD COLUMN stale INTEGER NOT NULL DEFAULT 1")
 
+            tool_fields = {row["name"] for row in conn.execute("PRAGMA table_info(tools)")}
+            if "stale" not in tool_fields:
+                conn.execute("ALTER TABLE tools ADD COLUMN stale INTEGER NOT NULL DEFAULT 0")
+
+    def mark_tool_stale(self, tool_id: str, indexed_at: str) -> None:
+        """Flag the observed index generation only; never poison a newer re-index."""
+        with self._connect() as conn:
+            conn.execute("UPDATE tools SET stale=1 WHERE tool_id=? AND indexed_at=?", (tool_id, indexed_at))
+
+    def call_admission_status(self, expected: dict[str, Any], config: GatewayConfig) -> str:
+        """Check the current row and server in one SQLite snapshot before dispatch."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT t.server, t.name, t.indexed_at, t.stale AS tool_stale, "
+                "s.stale AS server_stale, s.config_fingerprint "
+                "FROM tools t JOIN servers s ON s.server=t.server WHERE t.tool_id=?",
+                (expected["tool_id"],),
+            ).fetchone()
+        cfg = config.servers.get(expected["server"])
+        if (row is None or cfg is None or not cfg.enabled or row["server"] != expected["server"]
+                or row["name"] != expected["name"] or row["server_stale"]
+                or row["config_fingerprint"] != server_config_fingerprint(cfg)):
+            return "changed"
+        if row["tool_stale"]:
+            return "stale"
+        if row["indexed_at"] != expected["indexed_at"]:
+            return "changed"
+        return "current"
+
     def mark_stale(self, server: str) -> None:
         with self._connect() as conn:
             conn.execute("UPDATE servers SET stale=1 WHERE server=?", (server,))
@@ -277,6 +306,7 @@ class ToolCatalog:
                     "name": r["name"],
                     "summary": r["summary"],
                     "read_only": r["read_only"],
+                    "stale": r["stale"],
                     "estimated_tokens": r["estimated_tokens"],
                     "score": 1.0,
                 }
@@ -350,6 +380,7 @@ class ToolCatalog:
                             "name": r["name"],
                             "summary": r["summary"],
                             "read_only": r["read_only"],
+                            "stale": r["stale"],
                             "estimated_tokens": r["estimated_tokens"],
                             "score": round(score, 3),
                         },
@@ -371,6 +402,7 @@ class ToolCatalog:
             "annotations": json.loads(row["annotations_json"]),
             "param_names": row["param_names"],
             "read_only": bool(row["read_only"]),
+            "stale": bool(row["stale"]),
             "schema_bytes": int(row["schema_bytes"]),
             "estimated_tokens": int(row["estimated_tokens"]),
             "indexed_at": row["indexed_at"],
