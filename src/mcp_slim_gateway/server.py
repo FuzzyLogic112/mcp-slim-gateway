@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover - compatibility with mcp 1.x
 
 from .catalog import ToolCatalog
 from .config import GatewayConfig, load_config
-from .runtime import DownstreamPool, MetadataChanged, QueueTimeout, UnknownOutcome, _serialize_tool_obj, valid_arguments
+from .runtime import DownstreamPool, CatalogChanged, MetadataChanged, QueueTimeout, UnknownOutcome, _serialize_tool_obj, valid_arguments
 from .schema_pages import schema_page
 from .security import check_tool_policy, sanitize_output_value, _is_secret_field
 from .tokens import build_token_audit_report
@@ -235,8 +235,16 @@ def create_gateway_server(
 
         if not valid_arguments(entry["inputSchema"], arguments or {}):
             return safe({"status": "error", "tool_id": tool_id, "error": "Arguments do not satisfy the indexed inputSchema"})
+        def verify_catalog() -> None:
+            status = catalog.call_admission_status(entry, config)
+            if status != "current":
+                raise CatalogChanged(status)
+
         try:
-            raw_res = await pool.call_tool(server_name, tool_name, dict(arguments or {}), entry)
+            raw_res = await pool.call_tool(server_name, tool_name, dict(arguments or {}), entry, verify_catalog)
+        except CatalogChanged as exc:
+            return safe({"status": "error", "stale": exc.stale,
+                         "hint": "Catalog changed; inspect current tool or re-index: mcp-slim index"})
         except MetadataChanged:
             catalog.mark_tool_stale(tool_id, entry["indexed_at"])
             return safe({"status": "error", "stale": True, "hint": "Downstream definition changed; re-index: mcp-slim index"})

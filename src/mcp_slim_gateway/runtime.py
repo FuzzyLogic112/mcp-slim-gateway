@@ -7,6 +7,7 @@ import logging
 import os
 import sys
 from contextlib import asynccontextmanager
+from collections.abc import Callable
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -141,6 +142,14 @@ class MetadataChanged(RuntimeError):
     """The live tool no longer matches the indexed definition."""
 
 
+class CatalogChanged(RuntimeError):
+    """Admission snapshot is stale or was invalidated by concurrent re-indexing."""
+
+    def __init__(self, status: str) -> None:
+        super().__init__("Catalog changed while waiting; review the current tool")
+        self.stale = status == "stale"
+
+
 class QueueTimeout(RuntimeError):
     """The request never acquired the downstream server; no call was sent."""
 
@@ -199,6 +208,7 @@ class _ToolRequest:
     arguments: dict[str, Any]
     future: asyncio.Future[dict[str, Any]]
     expected: dict[str, Any]
+    verify_catalog: Callable[[], None]
 
 
 class _ServerRunner:
@@ -252,12 +262,14 @@ class _ServerRunner:
                 f"Failed to start downstream MCP server '{self.server_name}': {self._startup_error}"
             ) from self._startup_error
 
-    async def call_tool(self, tool_name: str, arguments: dict[str, Any], expected: dict[str, Any]) -> dict[str, Any]:
+    async def call_tool(self, tool_name: str, arguments: dict[str, Any], expected: dict[str, Any],
+                        verify_catalog: Callable[[], None]) -> dict[str, Any]:
         if not self.is_running:
             raise RuntimeError(f"Downstream MCP server '{self.server_name}' is not running.")
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
-        await self._queue.put(_ToolRequest(tool_name=tool_name, arguments=arguments, future=fut, expected=expected))
+        await self._queue.put(_ToolRequest(tool_name=tool_name, arguments=arguments, future=fut, expected=expected,
+                                          verify_catalog=verify_catalog))
         try:
             return await fut
         except asyncio.CancelledError:
@@ -284,10 +296,13 @@ class _ServerRunner:
     async def _checked_call(self, session, req):
         current = next((row for row in await list_all_tools(session, self.call_timeout_seconds)
                         if row["name"] == req.tool_name), None)
-        if current is None or any(current[k] != req.expected[k] for k in ("description", "inputSchema", "annotations")):
-            raise MetadataChanged("Downstream tool metadata changed; re-index and review")
         if req.future.cancelled():
             return None  # Never dispatch work abandoned while reading metadata.
+        # Re-index also runs in another process. Read the current generation again
+        # after the async tools/list round trip, just before issuing tools/call.
+        req.verify_catalog()
+        if current is None or any(current[k] != req.expected[k] for k in ("description", "inputSchema", "annotations")):
+            raise MetadataChanged("Downstream tool metadata changed; re-index and review")
         return await session.call_tool(req.tool_name, req.arguments)
 
     async def _execute(self, session, wire, req):
@@ -419,6 +434,7 @@ class DownstreamPool:
         tool_name: str,
         arguments: dict[str, Any],
         expected: dict[str, Any],
+        verify_catalog: Callable[[], None],
     ) -> dict[str, Any]:
         if server_name not in self.config.servers:
             raise KeyError(f"Downstream server '{server_name}' is not configured.")
@@ -435,6 +451,9 @@ class DownstreamPool:
         except TimeoutError as exc:
             raise QueueTimeout("Downstream queue wait expired before dispatch") from exc
         try:
+            # The caller may have captured its entry while a prior request was
+            # checking live metadata. Never let that queued snapshot bypass stale.
+            verify_catalog()
             runner = self._runners.get(server_name)
             if runner is not None and runner.is_alive and not runner.is_running:
                 self._retiring.add(runner)  # Owned until its stdio teardown finishes.
@@ -458,7 +477,7 @@ class DownstreamPool:
                     raise
                 self._stats_spawn_count[server_name] = self._stats_spawn_count.get(server_name, 0) + 1
 
-            res = await runner.call_tool(tool_name, arguments, expected)
+            res = await runner.call_tool(tool_name, arguments, expected, verify_catalog)
             self._stats_total_calls[server_name] = self._stats_total_calls.get(server_name, 0) + 1
             return res
         finally:

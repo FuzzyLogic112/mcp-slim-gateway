@@ -130,6 +130,26 @@ class ToolCatalog:
         with self._connect() as conn:
             conn.execute("UPDATE tools SET stale=1 WHERE tool_id=? AND indexed_at=?", (tool_id, indexed_at))
 
+    def call_admission_status(self, expected: dict[str, Any], config: GatewayConfig) -> str:
+        """Check the current row and server in one SQLite snapshot before dispatch."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT t.server, t.name, t.indexed_at, t.stale AS tool_stale, "
+                "s.stale AS server_stale, s.config_fingerprint "
+                "FROM tools t JOIN servers s ON s.server=t.server WHERE t.tool_id=?",
+                (expected["tool_id"],),
+            ).fetchone()
+        cfg = config.servers.get(expected["server"])
+        if (row is None or cfg is None or not cfg.enabled or row["server"] != expected["server"]
+                or row["name"] != expected["name"] or row["server_stale"]
+                or row["config_fingerprint"] != server_config_fingerprint(cfg)):
+            return "changed"
+        if row["tool_stale"]:
+            return "stale"
+        if row["indexed_at"] != expected["indexed_at"]:
+            return "changed"
+        return "current"
+
     def mark_stale(self, server: str) -> None:
         with self._connect() as conn:
             conn.execute("UPDATE servers SET stale=1 WHERE server=?", (server,))

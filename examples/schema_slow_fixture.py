@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 
@@ -42,8 +43,19 @@ def main():
                         "serverInfo": {"name": "synthetic-fixture", "version": "1"}})
         elif method == "tools/list":
             record("listed")
+            rev = revision.read_text(encoding="utf-8")
+            if rev in ("flip", "hold"):
+                changed = rev == "flip"
+                revision.write_text("synthetic first edition", encoding="utf-8")
+                record("metadata_pending")
+                deadline = time.monotonic() + 8
+                while not (revision.parent / "release").exists():
+                    if time.monotonic() > deadline:
+                        raise RuntimeError("fixture metadata gate expired")
+                    time.sleep(0.02)
+                rev = "synthetic second edition" if changed else "synthetic first edition"
             reply(req, {"tools": [{"name": name,
-                                   "description": revision.read_text(encoding="utf-8") if name == "fast" else name,
+                                   "description": rev if name == "fast" else name,
                                    "inputSchema": schema_for(name), "annotations": {"readOnlyHint": True}}
                                   for name in ["fast", "slow", "large"]]})
         elif method == "tools/call":

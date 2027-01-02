@@ -190,3 +190,70 @@ def test_queue_timeout_does_not_dispatch_request(tmp_path):
                 await asyncio.gather(pending, return_exceptions=True)
         assert not any(x.get("tool") == "fast" for x in events(tmp_path))
     asyncio.run(run())
+
+
+def test_queued_request_rechecks_stale_under_admission(tmp_path, monkeypatch):
+    async def run():
+        async with lab(tmp_path) as (invoke, cfg, db):
+            (tmp_path / "revision.txt").write_text("flip", encoding="utf-8")
+            first = asyncio.create_task(invoke("call_tool", tool_id="lab.fast"))
+            second = None
+            try:
+                await until_event(tmp_path, "metadata_pending")
+                # Ensure the second caller has captured the old (not yet stale) row.
+                captured = asyncio.Event()
+                original = db.get_tool
+
+                def get_tool(tool_id):
+                    row = original(tool_id)
+                    if tool_id == "lab.fast" and row and not row["stale"]:
+                        captured.set()
+                    return row
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(db, "get_tool", get_tool)
+                    second = asyncio.create_task(invoke("call_tool", tool_id="lab.fast"))
+                    await asyncio.wait_for(captured.wait(), 4)
+                (tmp_path / "release").touch()
+                rejected, queued = await asyncio.gather(first, second)
+                assert rejected.get("stale") is True
+                assert queued["status"] != "ok", queued
+                assert not any(x.get("tool") == "fast" for x in events(tmp_path))
+                assert db.get_tool("lab.fast")["stale"]
+                assert (await invoke("call_tool", tool_id="lab.large"))["status"] == "ok"
+                assert (await index_configured_servers(cfg, db))["failed_server_count"] == 0
+                assert (await invoke("call_tool", tool_id="lab.fast"))["status"] == "ok"
+            finally:
+                (tmp_path / "release").touch()
+                for pending in (first, second):
+                    if pending is not None and not pending.done():
+                        pending.cancel()
+                await asyncio.gather(*(p for p in (first, second) if p is not None), return_exceptions=True)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("revision", ["hold", "flip"])
+def test_reindex_during_live_metadata_blocks_old_generation(tmp_path, revision):
+    async def run():
+        async with lab(tmp_path) as (invoke, cfg, db):
+            old = db.get_tool("lab.fast")["indexed_at"]
+            (tmp_path / "revision.txt").write_text(revision, encoding="utf-8")
+            first = asyncio.create_task(invoke("call_tool", tool_id="lab.fast"))
+            try:
+                await until_event(tmp_path, "metadata_pending")
+                # A new process can successfully re-index while a live request validates.
+                assert (await index_configured_servers(cfg, db))["failed_server_count"] == 0
+                current = db.get_tool("lab.fast")
+                assert current["indexed_at"] != old and not current["stale"]
+                (tmp_path / "release").touch()
+                result = await first
+                assert result["status"] != "ok", result
+                assert not any(x.get("tool") == "fast" for x in events(tmp_path))
+                assert not db.get_tool("lab.fast")["stale"]  # Don't poison the new generation.
+                assert (await invoke("call_tool", tool_id="lab.fast"))["status"] == "ok"
+            finally:
+                (tmp_path / "release").touch()
+                if not first.done():
+                    first.cancel()
+                await asyncio.gather(first, return_exceptions=True)
+    asyncio.run(run())
