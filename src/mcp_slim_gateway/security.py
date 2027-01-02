@@ -136,7 +136,7 @@ def sanitize_output_value(
     value: Any,
     *,
     redact: bool,
-    max_chars: int,
+    max_chars: int | None,
     metadata: bool = False,
     known_secrets: tuple[str, ...] = (),
 ) -> tuple[Any, list[str], bool]:
@@ -187,6 +187,11 @@ def sanitize_output_value(
                     note(["STRUCTURED_CREDENTIAL"])
                     # Omit sensitive samples/constraints visibly, not as usable defaults.
                     safe_val = "[REDACTED:SECRET]"
+                elif in_schema and key in ("default", "example", "examples", "enum", "const"):
+                    # These contain sample *data*, not schema declarations. Walk them
+                    # as ordinary values so nested credential fields are not mistaken
+                    # for schema property definitions.
+                    safe_val = _walk(val, depth + 1)
                 elif redact and not is_schema and _is_secret_field(str(key)):
                     note(["STRUCTURED_CREDENTIAL"])
                     safe_val = "[REDACTED:SECRET]"
@@ -205,7 +210,7 @@ def sanitize_output_value(
         return obj
 
     sanitized = _walk(value)
-    if len(json.dumps(sanitized, ensure_ascii=True)) > max_chars:
+    if max_chars is not None and len(json.dumps(sanitized, ensure_ascii=True)) > max_chars:
         # Explicitly omit rather than truncate into an invalid or misleading schema.
         marker = {"output_truncated": True, "message": "Result omitted: max_output_chars exceeded."}
         if len(json.dumps(marker)) > max_chars:

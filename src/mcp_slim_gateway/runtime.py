@@ -11,7 +11,8 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from mcp import ClientSession, StdioServerParameters
+from anyio import fail_after
+from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client, get_default_environment
 from mcp.types import PaginatedRequestParams
 from jsonschema.validators import validator_for
@@ -136,6 +137,62 @@ def _serialize_call_result(call_res: Any) -> dict[str, Any]:
     return payload
 
 
+class MetadataChanged(RuntimeError):
+    """The live tool no longer matches the indexed definition."""
+
+
+class QueueTimeout(RuntimeError):
+    """The request never acquired the downstream server; no call was sent."""
+
+
+class UnknownOutcome(RuntimeError):
+    """The tool call was dispatched and its outcome is not confirmed."""
+
+
+class _DispatchStream:
+    """Observe wire IDs, not private SDK counters. One active call per session."""
+
+    def __init__(self, target):
+        self.target = target
+        self.reset()
+
+    def reset(self):
+        self.call_id = None
+        self.cancel_sent = False
+
+    async def __aenter__(self):
+        await self.target.__aenter__()
+        return self
+
+    async def __aexit__(self, *exc):
+        return await self.target.__aexit__(*exc)
+
+    async def send(self, envelope):
+        msg = getattr(envelope.message, "root", envelope.message)
+        await self.target.send(envelope)
+        if getattr(msg, "method", None) == "tools/call":
+            self.call_id = msg.id
+        elif getattr(msg, "method", None) == "notifications/cancelled":
+            self.cancel_sent = (msg.params or {}).get("requestId") == self.call_id
+
+    async def cancel_if_needed(self, session):
+        if self.call_id is None or self.cancel_sent:
+            return
+        # SDK 2.x normally emits the notification itself when the task is
+        # cancelled. SDK 1.x only drops its local response waiter.
+        params = types.CancelledNotificationParams.model_validate(
+            {"requestId": self.call_id, "reason": "gateway call abandoned"}
+        )
+        note = types.CancelledNotification(params=params)
+        if hasattr(types.ClientNotification, "model_validate"):  # SDK 1.x root model
+            note = types.ClientNotification(note)
+        try:
+            await asyncio.wait_for(session.send_notification(note), timeout=0.5)
+        except Exception:
+            # Transport may already be gone. No rollback or safe retry implied.
+            logger.debug("Cancellation notification could not be delivered")
+
+
 @dataclass
 class _ToolRequest:
     tool_name: str
@@ -201,7 +258,14 @@ class _ServerRunner:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         await self._queue.put(_ToolRequest(tool_name=tool_name, arguments=arguments, future=fut, expected=expected))
-        return await fut
+        try:
+            return await fut
+        except asyncio.CancelledError:
+            # Invalidate BEFORE releasing admission. The next caller must never
+            # queue behind an abandoned call, even during transport teardown.
+            self._accepting = False
+            self._queue.put_nowait(None)
+            raise
 
     async def stop(self) -> None:
         if self._task is None or self._task.done():
@@ -217,12 +281,47 @@ class _ServerRunner:
             except (asyncio.CancelledError, Exception):
                 pass
 
+    async def _checked_call(self, session, req):
+        current = next((row for row in await list_all_tools(session, self.call_timeout_seconds)
+                        if row["name"] == req.tool_name), None)
+        if current is None or any(current[k] != req.expected[k] for k in ("description", "inputSchema", "annotations")):
+            raise MetadataChanged("Downstream tool metadata changed; re-index and review")
+        if req.future.cancelled():
+            return None  # Never dispatch work abandoned while reading metadata.
+        return await session.call_tool(req.tool_name, req.arguments)
+
+    async def _execute(self, session, wire, req):
+        wire.reset()
+        work = asyncio.create_task(self._checked_call(session, req))
+        try:
+            done, _ = await asyncio.wait((work, req.future), timeout=self.call_timeout_seconds,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if work in done:
+                try:
+                    return work.result()
+                except Exception as exc:
+                    if wire.call_id is not None:
+                        # Includes EOF and a result that could not be decoded.
+                        self._accepting = False
+                        raise UnknownOutcome("Downstream result not confirmed") from exc
+                    raise
+            self._accepting = False
+            if wire.call_id is not None:
+                raise UnknownOutcome("Downstream result not confirmed")
+            raise TimeoutError("Downstream request stopped before tool dispatch")
+        finally:
+            if not work.done():
+                work.cancel()
+                await asyncio.gather(work, return_exceptions=True)
+                await wire.cancel_if_needed(session)
+
     async def _run(self) -> None:
         params = _build_stdio_params(self.server_cfg)
         req = None
         try:
             async with _stdio_session(params) as (read_stream, write_stream):
-                async with ClientSession(read_stream, write_stream) as session:
+                wire = _DispatchStream(write_stream)
+                async with ClientSession(read_stream, wire) as session:
                     await asyncio.wait_for(
                         session.initialize(),
                         timeout=self.startup_timeout_seconds,
@@ -256,16 +355,10 @@ class _ServerRunner:
                             continue
                         self.last_used_at = time.monotonic()
                         try:
-                            current = next((row for row in await list_all_tools(session, self.call_timeout_seconds)
-                                            if row["name"] == req.tool_name), None)
-                            if current is None or any(current[k] != req.expected[k] for k in ("description", "inputSchema", "annotations")):
-                                raise RuntimeError("Downstream tool metadata changed; re-index and review")
+                            raw_res = await self._execute(session, wire, req)
                             if req.future.cancelled():
-                                continue
-                            raw_res = await asyncio.wait_for(
-                                session.call_tool(req.tool_name, req.arguments),
-                                timeout=self.call_timeout_seconds,
-                            )
+                                self.stop_reason = "caller_cancelled"
+                                break
                             self.call_count += 1
                             self.last_used_at = time.monotonic()
                             if not req.future.done():
@@ -273,7 +366,7 @@ class _ServerRunner:
                         except Exception as exc:
                             if not req.future.done():
                                 req.future.set_exception(exc)
-                            if isinstance(exc, (TimeoutError, ConnectionError)):
+                            if not self._accepting or isinstance(exc, (TimeoutError, ConnectionError)):
                                 self._accepting = False
                                 self.stop_reason = "call_failed"
                                 break
@@ -300,6 +393,7 @@ class DownstreamPool:
     def __init__(self, config: GatewayConfig) -> None:
         self.config = config
         self._runners: dict[str, _ServerRunner] = {}
+        self._retiring: set[_ServerRunner] = set()
         self._locks: dict[str, asyncio.Lock] = {}
         self._stats_spawn_count: dict[str, int] = {}
         self._stats_reap_count: dict[str, int] = {}
@@ -313,6 +407,7 @@ class DownstreamPool:
         return lock
 
     def _on_runner_stopped(self, server_name: str, runner: _ServerRunner) -> None:
+        self._retiring.discard(runner)
         if self._runners.get(server_name) is runner:
             del self._runners[server_name]
         if runner.stop_reason == "idle_timeout":
@@ -332,10 +427,17 @@ class DownstreamPool:
             raise RuntimeError(f"Downstream server '{server_name}' is disabled.")
 
         lock = self._get_lock(server_name)
-        async with lock:
+        # Keep admission until the call is finished or definitively abandoned.
+        # A waiter that times out here has not dispatched anything downstream.
+        try:
+            with fail_after(self.config.queue_timeout_seconds or self.config.call_timeout_seconds):
+                await lock.acquire()
+        except TimeoutError as exc:
+            raise QueueTimeout("Downstream queue wait expired before dispatch") from exc
+        try:
             runner = self._runners.get(server_name)
             if runner is not None and runner.is_alive and not runner.is_running:
-                await runner.stop()
+                self._retiring.add(runner)  # Owned until its stdio teardown finishes.
                 runner = None
             if runner is None or not runner.is_running:
                 idle_ttl = srv_cfg.idle_ttl_seconds or self.config.idle_ttl_seconds
@@ -356,9 +458,11 @@ class DownstreamPool:
                     raise
                 self._stats_spawn_count[server_name] = self._stats_spawn_count.get(server_name, 0) + 1
 
-        res = await runner.call_tool(tool_name, arguments, expected)
-        self._stats_total_calls[server_name] = self._stats_total_calls.get(server_name, 0) + 1
-        return res
+            res = await runner.call_tool(tool_name, arguments, expected)
+            self._stats_total_calls[server_name] = self._stats_total_calls.get(server_name, 0) + 1
+            return res
+        finally:
+            lock.release()
 
     def status_snapshot(self) -> dict[str, Any]:
         now = time.monotonic()
@@ -392,7 +496,7 @@ class DownstreamPool:
         }
 
     async def close_all(self) -> None:
-        runners = list(self._runners.values())
+        runners = set(self._runners.values()) | self._retiring
         if not runners:
             return
         await asyncio.gather(*(r.stop() for r in runners), return_exceptions=True)

@@ -121,6 +121,15 @@ class ToolCatalog:
             if "stale" not in fields:
                 conn.execute("ALTER TABLE servers ADD COLUMN stale INTEGER NOT NULL DEFAULT 1")
 
+            tool_fields = {row["name"] for row in conn.execute("PRAGMA table_info(tools)")}
+            if "stale" not in tool_fields:
+                conn.execute("ALTER TABLE tools ADD COLUMN stale INTEGER NOT NULL DEFAULT 0")
+
+    def mark_tool_stale(self, tool_id: str, indexed_at: str) -> None:
+        """Flag the observed index generation only; never poison a newer re-index."""
+        with self._connect() as conn:
+            conn.execute("UPDATE tools SET stale=1 WHERE tool_id=? AND indexed_at=?", (tool_id, indexed_at))
+
     def mark_stale(self, server: str) -> None:
         with self._connect() as conn:
             conn.execute("UPDATE servers SET stale=1 WHERE server=?", (server,))
@@ -277,6 +286,7 @@ class ToolCatalog:
                     "name": r["name"],
                     "summary": r["summary"],
                     "read_only": r["read_only"],
+                    "stale": r["stale"],
                     "estimated_tokens": r["estimated_tokens"],
                     "score": 1.0,
                 }
@@ -350,6 +360,7 @@ class ToolCatalog:
                             "name": r["name"],
                             "summary": r["summary"],
                             "read_only": r["read_only"],
+                            "stale": r["stale"],
                             "estimated_tokens": r["estimated_tokens"],
                             "score": round(score, 3),
                         },
@@ -371,6 +382,7 @@ class ToolCatalog:
             "annotations": json.loads(row["annotations_json"]),
             "param_names": row["param_names"],
             "read_only": bool(row["read_only"]),
+            "stale": bool(row["stale"]),
             "schema_bytes": int(row["schema_bytes"]),
             "estimated_tokens": int(row["estimated_tokens"]),
             "indexed_at": row["indexed_at"],
